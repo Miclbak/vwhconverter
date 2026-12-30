@@ -10,7 +10,8 @@ PowerShell 7 (`pwsh`) on Windows, Linux (e.g. Ubuntu) and macOS.
 ## Features
 
 - Converts single files, folders and sub-folders (`-Recurse`), several sources at once
-- Reads current and older archive layouts (e.g. archives from 2018)
+- Reads current and older archive layouts (e.g. archives from 2018); archives with an unknown
+  layout fail with exit code `1` instead of giving a CSV with wrong values
 - Local paths, mapped drives and UNC paths (`\\server\share`, `//server/share`, `\\?\UNC\...`)
 - Other account for shares (`-User`, password prompted once) and retries on transient SMB errors
 - **Wide** format (default): one row per timestamp, one column per trend, optional resampling

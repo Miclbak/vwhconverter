@@ -172,6 +172,11 @@
                                      order from the XML, fixed decimals) with -VisiWinHeaderPath,
                                      -StartTime and -EndTime. Reads the older archive layout
                                      (records prefixed with FE EF EF FE), e.g. archives from 2018.
+    1.9.1    2026-12-30  Joël Bäck   Archives with an unknown layout fail (exit code 1) instead of
+                                     giving a CSV with wrong values: every trend stream is checked
+                                     for header version, data type, exact stream size, record
+                                     markers, flags and plausible times (2000 or later, not before
+                                     the archive start, at most one day in the future).
 
     LOGGING
     Every run writes "<script folder>\Logs\VwhConverter_yyyy-MM-dd.log" (one file per day,
@@ -295,7 +300,7 @@ param(
 
 begin {
     $ScriptName    = 'VwhConverter'
-    $ScriptVersion = '1.9.0'
+    $ScriptVersion = '1.9.1'
     $script:remainingHandled = $false
     $ScriptDate    = '2026-12-30'
     $ScriptAuthor  = 'Joël Bäck'
@@ -790,9 +795,23 @@ namespace VisiWin7
                 ? ReadConfig(cf.Read("CONFIG"), idx)
                 : new Dictionary<int, string[]>();
 
+            // Plausible record times: from 2000 (or the archive start) to one day from now.
+            // Values outside mean an unknown archive layout, which must not give a CSV with wrong values.
+            double minTime = new DateTime(2000, 1, 1).ToOADate();
+            double maxTime = DateTime.Now.AddDays(1).ToOADate();
+            if (cf.Has("ARCHIVE"))
+            {
+                byte[] ab = cf.Read("ARCHIVE");
+                if (ab.Length < 20) throw new InvalidDataException("Unknown archive layout: ARCHIVE stream is too short - not converted to avoid wrong values.");
+                double start = BitConverter.ToDouble(ab, 12);
+                if (!(start >= minTime && start <= maxTime))
+                    throw new InvalidDataException("Unknown archive layout: implausible archive start " + FormatOaDate(start) + " - not converted to avoid wrong values.");
+                minTime = start - 1.0 / 86400;
+            }
+
             foreach (int k in idx)
             {
-                Trend t = ParseTrend(cf.Read("T_" + k), k);
+                Trend t = ParseTrend(cf.Read("T_" + k), k, minTime, maxTime);
                 string[] nv;
                 if (names.TryGetValue(k, out nv)) { t.Name = nv[0]; t.Variable = nv[1]; }
                 else { t.Name = "T_" + k; t.Variable = ""; }
@@ -803,31 +822,32 @@ namespace VisiWin7
             return a;
         }
 
-        private static Trend ParseTrend(byte[] b, int k)
+        private static Trend ParseTrend(byte[] b, int k, double minTime, double maxTime)
         {
             if (b.Length < 52) throw new InvalidDataException("Stream T_" + k + " is too short.");
             int hs = (int)BitConverter.ToUInt32(b, 8);
             long count = BitConverter.ToUInt32(b, 32);
             int vs = (int)BitConverter.ToUInt32(b, 40);
             uint tc = BitConverter.ToUInt32(b, 48);
-            if (hs < 52 || hs > b.Length || (vs != 1 && vs != 2 && vs != 4 && vs != 8))
-                throw new InvalidDataException("Unsupported header in T_" + k + " (header=" + hs + ", valueSize=" + vs + ", type=" + tc + ").");
-
-            // Older archives (e.g. 2018) prefix each record with the marker FE EF EF FE and 2 further bytes
-            int pre = (b.Length >= hs + 6 && b[hs] == 0xFE && b[hs + 1] == 0xEF && b[hs + 2] == 0xEF && b[hs + 3] == 0xFE) ? 6 : 0;
-            int rs = pre + 12 + vs;                 // [prefix] + 8 byte time + 4 byte flags + value
-            long avail = (b.Length - hs) / rs;
-            if (count > avail) count = avail;
+            uint version = BitConverter.ToUInt32(b, 0);
+            if (version != 2 || hs < 52 || hs > b.Length)
+                throw Unknown(k, "header version " + version + ", header size " + hs);
 
             string dt;
-            switch (tc)
+            switch ((tc << 4) | (uint)vs)
             {
-                case 296: dt = "double"; break;
-                case 310: dt = "int32"; break;
-                case 307: dt = "int16"; break;
-                case 305: dt = "byte"; break;
-                default:  dt = "type" + tc + "/" + vs + "byte"; break;
+                case (296 << 4) | 8: dt = "double"; break;
+                case (310 << 4) | 4: dt = "int32"; break;
+                case (307 << 4) | 2: dt = "int16"; break;
+                case (305 << 4) | 1: dt = "byte"; break;
+                default: throw Unknown(k, "data type " + tc + " with " + vs + " byte values");
             }
+
+            // Older archives (e.g. 2018) prefix each record with the marker FE EF EF FE and 2 further bytes
+            int pre = IsRecordMarker(b, hs) ? 6 : 0;
+            int rs = pre + 12 + vs;                 // [prefix] + 8 byte time + 4 byte flags + value
+            if (b.Length != hs + count * rs)
+                throw Unknown(k, "stream size " + b.Length + " does not match " + count + " records of " + rs + " bytes");
 
             int n = (int)count;
             Trend t = new Trend();
@@ -837,8 +857,14 @@ namespace VisiWin7
             for (int i = 0; i < n; i++)
             {
                 int o = hs + i * rs + pre;
+                if (pre > 0 && !IsRecordMarker(b, o - pre))
+                    throw Unknown(k, "record " + i + " has no FE EF EF FE marker");
                 t.Times[i] = BitConverter.ToDouble(b, o);
                 t.Flags[i] = BitConverter.ToUInt32(b, o + 8);
+                if (!(t.Times[i] >= minTime && t.Times[i] <= maxTime))
+                    throw Unknown(k, "record " + i + " has implausible time " + FormatOaDate(t.Times[i]));
+                if ((t.Flags[i] & 0x00FFFFFFu) != 0)
+                    throw Unknown(k, "record " + i + " has unknown flags 0x" + t.Flags[i].ToString("X8", Inv));
                 switch (vs)
                 {
                     case 8: t.Values[i] = BitConverter.ToDouble(b, o + 12); break;
@@ -859,6 +885,22 @@ namespace VisiWin7
                 t.Times = keys; t.Flags = f2; t.Values = v2;
             }
             return t;
+        }
+
+        private static bool IsRecordMarker(byte[] b, int p)
+        {
+            return p + 4 <= b.Length && b[p] == 0xFE && b[p + 1] == 0xEF && b[p + 2] == 0xEF && b[p + 3] == 0xFE;
+        }
+
+        private static InvalidDataException Unknown(int k, string detail)
+        {
+            return new InvalidDataException("Unknown archive layout in T_" + k + ": " + detail + " - not converted to avoid wrong values.");
+        }
+
+        private static string FormatOaDate(double d)
+        {
+            if (double.IsNaN(d) || double.IsInfinity(d) || d < -657434 || d > 2958465) return d.ToString("R", Inv);
+            return DateTime.FromOADate(d).ToString(TsFormat, Inv);
         }
 
         // CONFIG holds fixed-size records: [uint index][name, 58 wchar][variable ...]
