@@ -92,16 +92,17 @@ function New-CompoundFile([System.Collections.Specialized.OrderedDictionary] $St
     return , $b
 }
 
-# Trend stream: 52 byte header, then [double time][uint flags][double value] records.
+# Trend stream: 52 byte header (version 2), then [double time][uint flags][double value] records.
 # -Legacy: older archives prefix each record with FE EF EF FE and 2 further bytes.
-function New-TrendStream([object[]] $Records, [switch] $Legacy) {
+function New-TrendStream([object[]] $Records, [switch] $Legacy, [uint32] $Type = 296) {
     $ms = New-Object System.IO.MemoryStream
     $bw = New-Object System.IO.BinaryWriter($ms)
     $h = New-Object byte[] 52
+    Set-Bytes $h 0 ([BitConverter]::GetBytes([uint32]2))
     Set-Bytes $h 8 ([BitConverter]::GetBytes([uint32]52))
     Set-Bytes $h 32 ([BitConverter]::GetBytes([uint32]$Records.Count))
     Set-Bytes $h 40 ([BitConverter]::GetBytes([uint32]8))
-    Set-Bytes $h 48 ([BitConverter]::GetBytes([uint32]296))
+    Set-Bytes $h 48 ([BitConverter]::GetBytes($Type))
     $bw.Write($h)
     foreach ($r in $Records) {
         if ($Legacy) { $bw.Write([byte[]](0xFE, 0xEF, 0xEF, 0xFE, 0x00, 0xC0)) }
@@ -260,6 +261,27 @@ try {
     [System.IO.File]::WriteAllBytes((Join-Path $bad 'broken.vwh'), (New-Object byte[] 600))
     $r = Invoke-Converter @($bad, '-OutputDirectory', (Join-Path $root 'badout'), '-NoLog')
     Assert ($r.ExitCode -eq 1) "exit code 1 (got $($r.ExitCode))" $r.Output
+
+    Write-Host 'Unknown archive layouts are rejected instead of giving wrong values'
+    $ok = @(@{ Time = (OA 0); Flags = 0; Value = 1.5 }, @{ Time = (OA 1); Flags = 0; Value = 2.5 })
+    $noMarker = New-TrendStream -Legacy $ok
+    $noMarker[52] = 0    # first record no longer starts with FE EF EF FE
+    $unknown = [ordered]@{
+        'type'     = New-TrendStream -Type 999 $ok
+        'year1999' = New-TrendStream @(@{ Time = ([datetime]'1999-12-31T23:59:59').ToOADate(); Flags = 0; Value = 1 })
+        'flags'    = New-TrendStream @(@{ Time = (OA 0); Flags = 0x1234; Value = 1 })
+        'marker'   = $noMarker
+    }
+    foreach ($name in $unknown.Keys) {
+        $dir = Join-Path (Join-Path $root 'unknown') $name
+        [void][System.IO.Directory]::CreateDirectory($dir)
+        $s = New-Object System.Collections.Specialized.OrderedDictionary
+        $s['T_1'] = $unknown[$name]
+        [System.IO.File]::WriteAllBytes((Join-Path $dir "$name.vwh"), (New-CompoundFile $s))
+        $o = Join-Path $dir 'out'
+        $r = Invoke-Converter @($dir, '-OutputDirectory', $o, '-NoLog')
+        Assert ($r.ExitCode -eq 1 -and $r.Output -match 'Unknown archive layout' -and -not (Test-Path -LiteralPath (Join-Path $o "$name.csv"))) "$name rejected, no CSV (exit code $($r.ExitCode))" $r.Output
+    }
 
     Write-Host 'VisiWin export uses profile order, fixed decimals and inclusive whole-second bounds'
     $profile = Join-Path $root 'profile.xml'
