@@ -116,6 +116,20 @@ Start in   C:\Tools
 
 Run the task as an account with access to the shares (no password prompt is possible).
 
+## Build
+
+Every push and pull request runs the [Build VwhConverter.exe](.github/workflows/build.yml)
+workflow. It compiles `VwhConverter.ps1` with [PS2EXE](https://github.com/MScholtes/PS2EXE),
+checks `VwhConverter.exe -Help` and uploads the exe (with README and LICENSE) as a build artifact
+on the workflow run page.
+
+To build locally in Windows PowerShell 5.1:
+
+```powershell
+Install-Module ps2exe -Scope CurrentUser
+Invoke-PS2EXE -inputFile .\VwhConverter.ps1 -outputFile .\VwhConverter.exe
+```
+
 ## License
 
 [MIT](LICENSE)
