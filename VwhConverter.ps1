@@ -91,11 +91,12 @@
 
 .NOTES
     Program : VwhConverter.exe
-    Version : 1.7.0
-    Date    : 2026-12-28
+    Version : 1.8.0
+    Date    : 2026-12-30
     Author  : Joël Bäck
 
     Windows console program (.NET Framework 4.x, included in Windows 10/11 and Server 2016+).
+    The script VwhConverter.ps1 also runs with PowerShell 7 (pwsh) on Windows, Linux and macOS.
 
     HISTORY
     Version  Date        Author      Changes
@@ -158,6 +159,13 @@
                                      Tool renamed from Convert-VwhToCsv to VwhConverter (program
                                      VwhConverter.exe, source VwhConverter.ps1, help, examples,
                                      log files VwhConverter_yyyy-MM-dd.log).
+    1.8.0    2026-12-30  Joël Bäck   Runs on Linux / macOS with PowerShell 7 (pwsh): platform path
+                                     separator and case-sensitive paths, UNC handling and -User
+                                     only on Windows (-User ignored with a warning elsewhere),
+                                     host/user/OS in the log without Windows-only variables.
+                                     CSV files always use CRLF line endings.
+                                     Fix: VwhConverter.ps1 started with "powershell.exe -File" ignored
+                                     the given paths (process block not run without pipeline input).
 
     LOGGING
     Every run writes "<script folder>\Logs\VwhConverter_yyyy-MM-dd.log" (one file per day,
@@ -271,10 +279,17 @@ param(
 
 begin {
     $ScriptName    = 'VwhConverter'
-    $ScriptVersion = '1.7.0'
+    $ScriptVersion = '1.8.0'
     $script:remainingHandled = $false
-    $ScriptDate    = '2026-12-28'
+    $ScriptDate    = '2026-12-30'
     $ScriptAuthor  = 'Joël Bäck'
+
+    # $IsWindows does not exist in Windows PowerShell 5.1
+    $onWindows = [System.IO.Path]::DirectorySeparatorChar -eq '\'
+    $sep = [System.IO.Path]::DirectorySeparatorChar
+    # Linux file systems are case-sensitive
+    $pathComparison = if ($onWindows) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+    $pathComparer   = if ($onWindows) { [StringComparer]::OrdinalIgnoreCase } else { [StringComparer]::Ordinal }
 
     # Full path of the running program: the .exe when compiled (PS2EXE does not set
     # $PSCommandPath / $PSScriptRoot), otherwise the source file
@@ -381,6 +396,11 @@ COMMON
 
 EXIT CODE
   0 = all archives converted or skipped, 1 = at least one archive failed, other = aborted.
+
+LINUX / MACOS
+  Run the script with PowerShell 7:  pwsh ./{SCRIPT}.ps1 /mnt/trend -Recurse
+  UNC paths and -User are Windows only: mount SMB shares (e.g. mount -t cifs) and use the
+  mount path. Default CSV and Logs folders are below the script folder.
 
 EXAMPLES
   # One archive, CSV to <script folder>\CSV
@@ -513,8 +533,11 @@ EXAMPLES
     Write-Host ('{0} v{1} ({2}) - Author: {3}' -f $ScriptName, $ScriptVersion, $ScriptDate, $ScriptAuthor) -ForegroundColor Cyan
     Write-Log ('=' * 100)
     Write-Log ('START  {0} v{1} ({2}), author {3}' -f $ScriptName, $ScriptVersion, $ScriptDate, $ScriptAuthor)
-    Write-Log ('Host   {0} | user {1}\{2} | PID {3} | PowerShell {4} {5}' -f $env:COMPUTERNAME, $env:USERDOMAIN, $env:USERNAME,
-                                                                        $PID, $PSVersionTable.PSVersion, $PSVersionTable.PSEdition)
+    $logUser = if ($onWindows) { [Environment]::UserDomainName + '\' + [Environment]::UserName } else { [Environment]::UserName }
+    try   { $osText = [System.Runtime.InteropServices.RuntimeInformation]::OSDescription }
+    catch { $osText = [Environment]::OSVersion.VersionString }    # .NET Framework < 4.7.1
+    Write-Log ('Host   {0} | user {1} | PID {2} | PowerShell {3} {4} | {5}' -f [Environment]::MachineName, $logUser,
+                                                                        $PID, $PSVersionTable.PSVersion, $PSVersionTable.PSEdition, $osText)
     Write-Log ('Program {0}' -f (Get-AppPath))
     Set-StrictMode -Version 2
 
@@ -1195,7 +1218,10 @@ namespace VisiWin7
         // ---------- helpers ----------
         private static StreamWriter Open(string path)
         {
-            return new StreamWriter(path, false, new UTF8Encoding(true), 1 << 20);
+            // CRLF on every platform, so CSV files are identical on Windows and Linux
+            StreamWriter w = new StreamWriter(path, false, new UTF8Encoding(true), 1 << 20);
+            w.NewLine = "\r\n";
+            return w;
         }
 
         private static void Commit(string tmp, string path)
@@ -1445,6 +1471,14 @@ namespace VisiWin7
             $p = $p -replace '%20', ' '      # URL-encoded spaces, only if the literal name does not exist
         }
         $p = $p -replace '^(?i)(Microsoft\.PowerShell\.Core\\)?FileSystem::', ''
+        if (-not $onWindows) {
+            # Linux / macOS: no UNC paths (mount SMB shares, e.g. /mnt/trend); relative and ~ paths are resolved
+            if (-not [System.IO.Path]::IsPathRooted($p)) {
+                $p = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($p)
+            }
+            if ($p.Length -gt 1) { $p = $p.TrimEnd('/') }
+            return $p
+        }
         if ($p -match '^(?i)[\\/]{2}\?[\\/]UNC[\\/]') { $p = '\\' + $p.Substring(8) }   # \\?\UNC\server\share
         elseif ($p -match '^[\\/]{2}\?[\\/]') { $p = $p.Substring(4) }                  # \\?\C:\...
         if ($p -match '^[\\/]{2}[^\\/?]') {                                             # \\server\... or //server/...
@@ -1458,7 +1492,7 @@ namespace VisiWin7
         return $p
     }
 
-    function Test-UncPath([string] $P) { return $P.StartsWith('\\') }
+    function Test-UncPath([string] $P) { return $onWindows -and $P.StartsWith('\\') }
 
     # "\\server\share\a\b" -> "\\server\share"
     function Get-UncShare([string] $P) {
@@ -1502,14 +1536,18 @@ namespace VisiWin7
 
     # Relative folder of $Dir below $Root ('' if not below it)
     function Get-RelativeDir([string] $Root, [string] $Dir) {
-        $r = $Root.TrimEnd('\'); $d = $Dir.TrimEnd('\')
-        if ($d.Length -gt $r.Length -and $d.StartsWith($r + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $r = $Root.TrimEnd($sep); $d = $Dir.TrimEnd($sep)
+        if ($d.Length -gt $r.Length -and $d.StartsWith($r + $sep, $pathComparison)) {
             return $d.Substring($r.Length + 1)
         }
         return ''
     }
 
     # ---------- -User: ask for the password once ----------
+    if ($User -and -not $onWindows) {
+        Write-Log -Level Warning "-User is only supported on Windows and is ignored. Mount the share with the required account instead (e.g. mount -t cifs)."
+        $User = $null
+    }
     if ($User -and $Credential -eq [System.Management.Automation.PSCredential]::Empty) {
         $Credential = $null
         try { $Credential = Get-Credential -UserName $User -Message "Password for $User (network shares)" } catch { }
@@ -1557,96 +1595,106 @@ namespace VisiWin7
 
     $pattern = '(?i)\.vwh(\.zip)?$'
     $jobs = New-Object System.Collections.Generic.List[object]
+
+    # Queues the archives of the given sources (from process, or from end when process did not run)
+    function Add-SourceJobs([string[]] $Path) {
+        $pathList = @($Path)
+        if ($RemainingArguments -and -not $script:remainingHandled) {
+            $script:remainingHandled = $true
+            $unknown = @($RemainingArguments | Where-Object { $_ -match '^-[A-Za-z]' })
+            if ($unknown.Count -gt 0) {
+                Write-Log -Level Error ("Unknown parameter(s): {0}" -f ($unknown -join ', '))
+                throw ("Unknown parameter(s): {0}. See: {1} -Help" -f ($unknown -join ', '), $ScriptName)
+            }
+            # several sources given as separate arguments: "\\hmi01\Trend Data" "\\hmi02\Trend Data"
+            $allPaths = $true
+            foreach ($r in $RemainingArguments) {
+                $t = $null
+                try { $t = Resolve-FsPath $r } catch { }
+                if (-not ($t -and ([System.IO.Directory]::Exists($t) -or [System.IO.File]::Exists($t) -or $t -match '[\*\?]'))) { $allPaths = $false; break }
+            }
+            $joined = (@($pathList)[-1] + ' ' + ($RemainingArguments -join ' '))
+            $test = $null
+            try { $test = Resolve-FsPath $joined } catch { }
+            if ($allPaths) {
+                $pathList = @($pathList) + @($RemainingArguments)
+                Write-Log -Level Debug ("Additional sources: {0}" -f ($RemainingArguments -join ' | '))
+            }
+            elseif ($test -and ([System.IO.Directory]::Exists($test) -or [System.IO.File]::Exists($test))) {
+                Write-Log -Level Warning ("Unquoted path with spaces detected, using '$joined'. " +
+                                          'Please put paths with spaces in double quotes: "\\server\my share\folder".')
+                $pathList[-1] = $joined
+            }
+            else {
+                $pieces = (@(@($pathList)[-1]) + @($RemainingArguments)) -join "', '"
+                $msg = "Path not found or path with spaces not quoted. Received separate pieces: '$pieces'. Use for example: $ScriptName ""$joined"" (or check that each source exists)"
+                Write-Log -Level Error $msg
+                throw $msg
+            }
+        }
+
+        foreach ($raw in $pathList) {
+            if ([string]::IsNullOrWhiteSpace($raw)) { continue }
+            $p = Resolve-FsPath $raw
+            Connect-UncShare $p
+
+            $items = @()
+            if ([System.IO.Directory]::Exists($p)) {
+                $items = @(New-Object System.IO.DirectoryInfo($p))
+            }
+            elseif ([System.IO.File]::Exists($p)) {
+                $items = @(New-Object System.IO.FileInfo($p))
+            }
+            elseif ($p -match '[\*\?\[]') {
+                # wildcard; provider-qualified so it works on UNC from any current location
+                $items = @(Get-Item -Path ('Microsoft.PowerShell.Core\FileSystem::' + $p) -Force -ErrorAction SilentlyContinue)
+            }
+
+            if ($items.Count -eq 0) { Write-Log -Level Warning "Path not found or not accessible: $p$(Get-AccessHint $p)"; continue }
+
+            foreach ($item in $items) {
+                if ($item -is [System.IO.DirectoryInfo]) {
+                    $root = $item.FullName
+                    $enumErrors = $null
+                    Get-ChildItem -LiteralPath ('Microsoft.PowerShell.Core\FileSystem::' + $root) -File -Recurse:$Recurse -Force `
+                                  -ErrorAction SilentlyContinue -ErrorVariable enumErrors |
+                        Where-Object { $_.Name -match $pattern } |
+                        ForEach-Object { $jobs.Add([pscustomobject]@{ File = $_; Root = $root }) }
+                    Write-Log "Scanned $root (recurse: $([bool]$Recurse))" -Level Debug
+                    foreach ($e in @($enumErrors)) {
+                        if ($e) { Write-Log -Level Warning "Not readable, skipped: $($e.TargetObject) ($($e.Exception.Message))" }
+                    }
+                }
+                elseif ($item.Name -match $pattern) {
+                    $jobs.Add([pscustomobject]@{ File = $item; Root = $item.DirectoryName })
+                    Write-Log "Queued: $($item.FullName)" -Level Debug
+                }
+                else {
+                    Write-Log -Level Warning "Not a *.vwh / *.vwh.zip file, skipped: $($item.FullName)"
+                }
+            }
+        }
+    }
+    $script:processRan = $false
 }
 
 process {
     if ($script:helpMode) { return }
-    $pathList = @($Path)
-    if ($RemainingArguments -and -not $script:remainingHandled) {
-        $script:remainingHandled = $true
-        $unknown = @($RemainingArguments | Where-Object { $_ -match '^-[A-Za-z]' })
-        if ($unknown.Count -gt 0) {
-            Write-Log -Level Error ("Unknown parameter(s): {0}" -f ($unknown -join ', '))
-            throw ("Unknown parameter(s): {0}. See: {1} -Help" -f ($unknown -join ', '), $ScriptName)
-        }
-        # several sources given as separate arguments: "\\hmi01\Trend Data" "\\hmi02\Trend Data"
-        $allPaths = $true
-        foreach ($r in $RemainingArguments) {
-            $t = $null
-            try { $t = Resolve-FsPath $r } catch { }
-            if (-not ($t -and ([System.IO.Directory]::Exists($t) -or [System.IO.File]::Exists($t) -or $t -match '[\*\?]'))) { $allPaths = $false; break }
-        }
-        $joined = (@($pathList)[-1] + ' ' + ($RemainingArguments -join ' '))
-        $test = $null
-        try { $test = Resolve-FsPath $joined } catch { }
-        if ($allPaths) {
-            $pathList = @($pathList) + @($RemainingArguments)
-            Write-Log -Level Debug ("Additional sources: {0}" -f ($RemainingArguments -join ' | '))
-        }
-        elseif ($test -and ([System.IO.Directory]::Exists($test) -or [System.IO.File]::Exists($test))) {
-            Write-Log -Level Warning ("Unquoted path with spaces detected, using '$joined'. " +
-                                      'Please put paths with spaces in double quotes: "\\server\my share\folder".')
-            $pathList[-1] = $joined
-        }
-        else {
-            $pieces = (@(@($pathList)[-1]) + @($RemainingArguments)) -join "', '"
-            $msg = "Path not found or path with spaces not quoted. Received separate pieces: '$pieces'. Use for example: $ScriptName ""$joined"" (or check that each source exists)"
-            Write-Log -Level Error $msg
-            throw $msg
-        }
-    }
-
-    foreach ($raw in $pathList) {
-        if ([string]::IsNullOrWhiteSpace($raw)) { continue }
-        $p = Resolve-FsPath $raw
-        Connect-UncShare $p
-
-        $items = @()
-        if ([System.IO.Directory]::Exists($p)) {
-            $items = @(New-Object System.IO.DirectoryInfo($p))
-        }
-        elseif ([System.IO.File]::Exists($p)) {
-            $items = @(New-Object System.IO.FileInfo($p))
-        }
-        elseif ($p -match '[\*\?\[]') {
-            # wildcard; provider-qualified so it works on UNC from any current location
-            $items = @(Get-Item -Path ('Microsoft.PowerShell.Core\FileSystem::' + $p) -Force -ErrorAction SilentlyContinue)
-        }
-
-        if ($items.Count -eq 0) { Write-Log -Level Warning "Path not found or not accessible: $p$(Get-AccessHint $p)"; continue }
-
-        foreach ($item in $items) {
-            if ($item -is [System.IO.DirectoryInfo]) {
-                $root = $item.FullName
-                $enumErrors = $null
-                Get-ChildItem -LiteralPath ('Microsoft.PowerShell.Core\FileSystem::' + $root) -File -Recurse:$Recurse -Force `
-                              -ErrorAction SilentlyContinue -ErrorVariable enumErrors |
-                    Where-Object { $_.Name -match $pattern } |
-                    ForEach-Object { $jobs.Add([pscustomobject]@{ File = $_; Root = $root }) }
-                Write-Log "Scanned $root (recurse: $([bool]$Recurse))" -Level Debug
-                foreach ($e in @($enumErrors)) {
-                    if ($e) { Write-Log -Level Warning "Not readable, skipped: $($e.TargetObject) ($($e.Exception.Message))" }
-                }
-            }
-            elseif ($item.Name -match $pattern) {
-                $jobs.Add([pscustomobject]@{ File = $item; Root = $item.DirectoryName })
-                Write-Log "Queued: $($item.FullName)" -Level Debug
-            }
-            else {
-                Write-Log -Level Warning "Not a *.vwh / *.vwh.zip file, skipped: $($item.FullName)"
-            }
-        }
-    }
+    $script:processRan = $true
+    Add-SourceJobs $Path
 }
 
 end {
     if ($script:helpMode) { return }
+    # Windows PowerShell 5.1 started with -File expects pipeline input; without input objects the process block
+    # does not run, so the -Path arguments are queued here
+    if (-not $script:processRan) { Add-SourceJobs $Path }
     try {
     Write-Log "Files found: $($jobs.Count)"
     if ($jobs.Count -eq 0) { Write-Log -Level Warning 'No *.vwh / *.vwh.zip files found.'; return }
 
     if ($outRoot) { Write-Log -Level Debug "Output folder: $outRoot" }
-    $seen  = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $seen  = New-Object 'System.Collections.Generic.HashSet[string]' ($pathComparer)
     $delim = [char]$Delimiter
     $n = 0
 

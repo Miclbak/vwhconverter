@@ -1,4 +1,4 @@
-name: Build VwhConverter.exe
+name: Test and build
 
 on:
   push:
@@ -9,7 +9,30 @@ permissions:
   contents: read
 
 jobs:
+  test:
+    name: Test (${{ matrix.os }}, ${{ matrix.shell }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            shell: pwsh
+          - os: windows-latest
+            shell: pwsh
+          - os: windows-latest
+            shell: powershell
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run tests
+        run: ./tests/Test-VwhConverter.ps1
+
   build:
+    needs: test
     runs-on: windows-latest
     defaults:
       run:
