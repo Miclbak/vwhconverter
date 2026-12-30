@@ -10,10 +10,12 @@ PowerShell 7 (`pwsh`) on Windows, Linux (e.g. Ubuntu) and macOS.
 ## Features
 
 - Converts single files, folders and sub-folders (`-Recurse`), several sources at once
+- Reads current and older archive layouts (e.g. archives from 2018)
 - Local paths, mapped drives and UNC paths (`\\server\share`, `//server/share`, `\\?\UNC\...`)
 - Other account for shares (`-User`, password prompted once) and retries on transient SMB errors
 - **Wide** format (default): one row per timestamp, one column per trend, optional resampling
 - **Long** format: one row per recorded value
+- **VisiWin** format: original export layout for a selected trend profile and time window
 - Trend descriptions read from a matching VisiWin XML file for column headers
 - Sample points as an extra column or a separate `*.samplepoints.csv`
 - Incremental runs: already converted archives are skipped, changed archives are converted again
@@ -40,7 +42,8 @@ pwsh ./VwhConverter.ps1 /mnt/trend -Recurse -OutputDirectory ~/export
 
 UNC paths and `-User` work on Windows only. On Linux, mount the SMB share first (for example
 `mount -t cifs //plc-hmi01/Trend\ Data /mnt/trend -o username=svc-visiwin`) and pass the mount
-path. File names are case-sensitive. CSV files are identical on all platforms (UTF-8 with BOM, CRLF).
+path. File names are case-sensitive. Wide and Long CSVs use UTF-8 with BOM; VisiWin CSVs use
+UTF-16LE with BOM. All formats use CRLF on every platform.
 
 ### Examples
 
@@ -78,7 +81,9 @@ Put paths containing spaces in double quotes and do not end a quoted path with a
 | `-OutputDirectory` | `<script folder>\CSV` | Output root folder. Sub-folder structure is kept. |
 | `-NextToSource` | off | Write each CSV next to its archive. |
 | `-Recurse` | off | Include sub-folders. |
-| `-Format` | `Wide` | `Wide` (one row per timestamp) or `Long` (one row per value). |
+| `-Format` | `Wide` | `Wide` (one row per timestamp), `Long` (one row per value), or `VisiWin` (original export layout). |
+| `-VisiWinHeaderPath` | – | Required for VisiWin: a CSV whose first two rows provide the `Name:` and `Unit:` fields in XML profile order. |
+| `-StartTime`, `-EndTime` | – | VisiWin only: inclusive whole-second bounds in archive time; omit either for an open bound. |
 | `-IntervalSeconds` | `0` | Wide only. `0` = every recorded timestamp, `> 0` = one row every n seconds. |
 | `-Delimiter` | `;` | Field separator (one character). |
 | `-XmlDescriptions` | `Auto` | `Auto` = use `<archive name>.xml` if found, `Off` = ignore XML files. |
@@ -113,12 +118,32 @@ trend's first value are empty.
 Timestamp; Trend; Description; Variable; Value; Status; Sample Point
 ```
 
+**VisiWin**
+
+Use `-Format VisiWin` to reproduce the original export layout. The matching trend profile XML
+(or `-XmlPath`) determines which trends appear, in what order, and with how many decimal
+places. Display names and units are not in the trend profile; supply them with a two-line
+metadata CSV or an original export via `-VisiWinHeaderPath`. Only its `Name:` and `Unit:`
+rows are read. The description row comes from XML, and timestamps and values are recomputed
+from the archive.
+
+The export writes one row per second containing a recorded value, using the last value of each
+trend through that second. Values carry forward across seconds; seconds with no recorded values
+are omitted. Use the same time window as the original export to reproduce a partial export.
+This format uses semicolons and does not include sample points.
+
+```powershell
+.\VwhConverter.ps1 .\Trending -Format VisiWin -VisiWinHeaderPath .\original-export.csv `
+    -StartTime '2026-12-10T07:40:04' -EndTime '2026-12-10T15:34:28' -OutputDirectory .\Export
+```
+
 ## Already converted archives
 
 By default an archive is skipped if its CSV already exists and is not older than the archive. If
 the archive was modified after the CSV was written (e.g. the active archive VisiWin is still
 appending to), it is converted again. Use `-SkipExisting` to always skip existing CSVs or
-`-ForceOverride` to convert everything again.
+`-ForceOverride` to convert everything again, including after changing the output format or
+VisiWin export window.
 
 ## Running from Task Scheduler
 

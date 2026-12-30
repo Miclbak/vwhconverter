@@ -27,6 +27,8 @@
         -IntervalSeconds n (n > 0) writes one row every n seconds instead (smaller file).
       Long: one row per recorded value
           Timestamp, Trend, Description, Variable, Value, Status, Sample Point
+      VisiWin: original export layout; requires a trend profile XML and -VisiWinHeaderPath.
+        -StartTime and -EndTime select an inclusive range of whole seconds.
       Field separator ';' by default (-Delimiter), decimal point always '.'.
 
     Sample points (default): last column "Sample Point", filled in the row with the sample
@@ -166,6 +168,10 @@
                                      CSV files always use CRLF line endings.
                                      Fix: VwhConverter.ps1 started with "powershell.exe -File" ignored
                                      the given paths (process block not run without pipeline input).
+    1.9.0    2026-12-30  Joël Bäck   New -Format VisiWin: original export layout (UTF-16LE, profile
+                                     order from the XML, fixed decimals) with -VisiWinHeaderPath,
+                                     -StartTime and -EndTime. Reads the older archive layout
+                                     (records prefixed with FE EF EF FE), e.g. archives from 2018.
 
     LOGGING
     Every run writes "<script folder>\Logs\VwhConverter_yyyy-MM-dd.log" (one file per day,
@@ -210,8 +216,18 @@ param(
 
     # Wide (default): one row per timestamp with all values (one column per trend)
     # Long          : one row per recorded value (Timestamp, Trend, Description, Variable, Value, Status)
-    [ValidateSet('Wide', 'Long')]
+    # VisiWin       : original export layout, with the selected trends from the XML profile
+    [ValidateSet('Wide', 'Long', 'VisiWin')]
     [string] $Format = 'Wide',
+
+    # VisiWin only: CSV containing the Name: and Unit: rows in XML trend profile order
+    [string] $VisiWinHeaderPath,
+
+    # VisiWin only: include seconds at or after this time (archive wall-clock time)
+    [datetime] $StartTime,
+
+    # VisiWin only: include seconds at or before this time (archive wall-clock time)
+    [datetime] $EndTime,
 
     # Wide only. 0 (default) = one row for every recorded timestamp;
     # > 0 = one row every n seconds (resampled, smaller file)
@@ -279,7 +295,7 @@ param(
 
 begin {
     $ScriptName    = 'VwhConverter'
-    $ScriptVersion = '1.8.0'
+    $ScriptVersion = '1.9.0'
     $script:remainingHandled = $false
     $ScriptDate    = '2026-12-30'
     $ScriptAuthor  = 'Joël Bäck'
@@ -340,11 +356,17 @@ OUTPUT LOCATION
   -NextToSource               Write each CSV next to its archive.
 
 CSV FORMAT
-  -Format Wide|Long           Wide (default): one row for each timestamp with all values,
+  -Format Wide|Long|VisiWin    Wide (default): one row for each timestamp with all values,
                               one column per trend (last recorded value carried forward).
                               Long: one row per recorded value
                               (Timestamp, Trend, Description, Variable, Value, Status,
                               Sample Point).
+                              VisiWin: original export layout (UTF-16LE, semicolon, fixed
+                              decimals and trend order from the matching XML profile).
+  -VisiWinHeaderPath <csv>     Required for VisiWin: Name: and Unit: rows in profile order.
+                              Only the first two lines are read; data rows are ignored.
+  -StartTime <date/time>       VisiWin only: first whole second to include, if specified.
+  -EndTime <date/time>         VisiWin only: last whole second to include, if specified.
   -IntervalSeconds <0-86400>  Wide only. 0 (default) = one row for every recorded timestamp;
                               >0 = one row every n seconds (much smaller file).
   -Delimiter <char>           Field separator, default ';' (Excel with Swiss/German settings).
@@ -551,6 +573,27 @@ EXAMPLES
         throw '-NextToSource and -OutputDirectory cannot be used together.'
     }
 
+    $startTicks = [long]0
+    $endTicks = [datetime]::MaxValue.Ticks
+    $visiWinHeaders = $null
+    if ($Format -eq 'VisiWin') {
+        if (-not $VisiWinHeaderPath -or $XmlDescriptions -eq 'Off') {
+            throw '-Format VisiWin requires -VisiWinHeaderPath and an XML trend profile.'
+        }
+        if ($Delimiter -ne ';' -or $IntervalSeconds -ne 0 -or $IncludeSamplePoints) {
+            throw '-Format VisiWin uses semicolons and does not support resampling or sample point export.'
+        }
+        if ($PSBoundParameters.ContainsKey('StartTime')) { $startTicks = $StartTime.Ticks }
+        if ($PSBoundParameters.ContainsKey('EndTime')) { $endTicks = $EndTime.Ticks }
+        if ($startTicks -gt $endTicks -or ($startTicks % [TimeSpan]::TicksPerSecond) -ne 0 -or
+            ($endTicks -ne [datetime]::MaxValue.Ticks -and ($endTicks % [TimeSpan]::TicksPerSecond) -ne 0)) {
+            throw '-StartTime and -EndTime must be whole seconds, with start at or before end.'
+        }
+    }
+    elseif ($VisiWinHeaderPath -or $PSBoundParameters.ContainsKey('StartTime') -or $PSBoundParameters.ContainsKey('EndTime')) {
+        throw '-VisiWinHeaderPath, -StartTime and -EndTime require -Format VisiWin.'
+    }
+
     $source = @'
 using System;
 using System.Collections.Generic;
@@ -744,7 +787,7 @@ namespace VisiWin7
             idx.Sort();
 
             Dictionary<int, string[]> names = cf.Has("CONFIG")
-                ? ReadConfig(cf.Read("CONFIG"), idx[idx.Count - 1])
+                ? ReadConfig(cf.Read("CONFIG"), idx)
                 : new Dictionary<int, string[]>();
 
             foreach (int k in idx)
@@ -770,7 +813,9 @@ namespace VisiWin7
             if (hs < 52 || hs > b.Length || (vs != 1 && vs != 2 && vs != 4 && vs != 8))
                 throw new InvalidDataException("Unsupported header in T_" + k + " (header=" + hs + ", valueSize=" + vs + ", type=" + tc + ").");
 
-            int rs = 12 + vs;                       // 8 byte time + 4 byte flags + value
+            // Older archives (e.g. 2018) prefix each record with the marker FE EF EF FE and 2 further bytes
+            int pre = (b.Length >= hs + 6 && b[hs] == 0xFE && b[hs + 1] == 0xEF && b[hs + 2] == 0xEF && b[hs + 3] == 0xFE) ? 6 : 0;
+            int rs = pre + 12 + vs;                 // [prefix] + 8 byte time + 4 byte flags + value
             long avail = (b.Length - hs) / rs;
             if (count > avail) count = avail;
 
@@ -791,7 +836,7 @@ namespace VisiWin7
             bool sorted = true;
             for (int i = 0; i < n; i++)
             {
-                int o = hs + i * rs;
+                int o = hs + i * rs + pre;
                 t.Times[i] = BitConverter.ToDouble(b, o);
                 t.Flags[i] = BitConverter.ToUInt32(b, o + 8);
                 switch (vs)
@@ -817,8 +862,9 @@ namespace VisiWin7
         }
 
         // CONFIG holds fixed-size records: [uint index][name, 58 wchar][variable ...]
-        private static Dictionary<int, string[]> ReadConfig(byte[] c, int maxIndex)
+        private static Dictionary<int, string[]> ReadConfig(byte[] c, List<int> indices)
         {
+            int maxIndex = indices[indices.Count - 1];
             Dictionary<int, string[]> res = new Dictionary<int, string[]>();
             int p1 = -1, stride = 0;
 
@@ -835,7 +881,7 @@ namespace VisiWin7
                 }
             }
 
-            for (int k = 1; k <= maxIndex; k++)
+            foreach (int k in indices)
             {
                 int p = -1;
                 if (p1 >= 0)
@@ -907,6 +953,68 @@ namespace VisiWin7
         }
 
         // ---------- writing ----------
+        public static long WriteVisiWin(Trend[] trends, int[] decimals, string path, string[] headers, long start, long end)
+        {
+            const long second = TimeSpan.TicksPerSecond;
+            SortedSet<long> seconds = new SortedSet<long>();
+            long[][] ticks = new long[trends.Length][];
+            string[] formats = new string[trends.Length];
+            for (int j = 0; j < trends.Length; j++)
+            {
+                Trend t = trends[j];
+                ticks[j] = new long[t.Count];
+                formats[j] = "F" + decimals[j].ToString(Inv);
+                for (int i = 0; i < t.Count; i++)
+                {
+                    long tick = ToTicks(t.Times[i]);
+                    if (tick != long.MinValue) tick -= tick % second;
+                    ticks[j][i] = tick;
+                    if (tick >= start && tick <= end) seconds.Add(tick);
+                }
+            }
+            if (seconds.Count == 0) throw new InvalidDataException("No trend data in the VisiWin export range.");
+
+            int[] ptr = new int[trends.Length];
+            string[] values = new string[trends.Length];
+            string tmp = path + ".tmp";
+            try
+            {
+                using (StreamWriter w = new StreamWriter(tmp, false, Encoding.Unicode, 1 << 20))
+                {
+                    w.NewLine = "\r\n";
+                    w.WriteLine(headers[0]);
+                    w.WriteLine(headers[1]);
+                    w.Write("Description:");
+                    foreach (Trend t in trends) { w.Write(';'); w.Write(Q(t.Description, ';')); }
+                    w.WriteLine();
+                    foreach (long tick in seconds)
+                    {
+                        w.Write(new DateTime(tick).ToString("dd.MM.yyyy HH:mm:ss", Inv));
+                        for (int j = 0; j < trends.Length; j++)
+                        {
+                            int p = ptr[j];
+                            while (p < ticks[j].Length && ticks[j][p] <= tick)
+                            {
+                                if (ticks[j][p] != long.MinValue)
+                                {
+                                    double rounded = Math.Round(trends[j].Values[p], decimals[j], MidpointRounding.AwayFromZero);
+                                    values[j] = " " + (rounded == 0 ? 0 : rounded).ToString(formats[j], Inv);
+                                }
+                                p++;
+                            }
+                            ptr[j] = p;
+                            w.Write(';');
+                            w.Write(values[j]);
+                        }
+                        w.WriteLine();
+                    }
+                }
+                Commit(tmp, path);
+            }
+            catch { TryDelete(tmp); throw; }
+            return seconds.Count;
+        }
+
         public static long WriteLong(Archive a, string path, char d) { return WriteLong(a, path, d, true); }
 
         // samplePointColumn: append "Sample Point" column. A sample point goes to the first value row with exactly its
@@ -1380,15 +1488,19 @@ namespace VisiWin7
         return $null
     }
 
+    function Read-TrendCurves([string] $XmlFile) {
+        $doc = New-Object System.Xml.XmlDocument
+        $doc.XmlResolver = $null
+        $doc.Load($XmlFile)                       # detects UTF-8 / UTF-16 automatically
+        return $doc.SelectNodes("//*[local-name()='TrendCurve']")
+    }
+
     # Reads <TrendCurve><Trend>..</Trend><Description>..</Description></TrendCurve> into a hashtable
     $xmlCache = @{}
     function Get-TrendDescriptions([string] $XmlFile) {
         if ($xmlCache.ContainsKey($XmlFile)) { return $xmlCache[$XmlFile] }
         $map = @{}
-        $doc = New-Object System.Xml.XmlDocument
-        $doc.XmlResolver = $null
-        $doc.Load($XmlFile)                       # detects UTF-8 / UTF-16 automatically
-        foreach ($node in $doc.SelectNodes("//*[local-name()='TrendCurve']")) {
+        foreach ($node in (Read-TrendCurves $XmlFile)) {
             $n = $node.SelectSingleNode("*[local-name()='Trend']")
             $d = $node.SelectSingleNode("*[local-name()='Description']")
             if ($null -ne $n -and $null -ne $d) {
@@ -1398,6 +1510,38 @@ namespace VisiWin7
         }
         $xmlCache[$XmlFile] = $map
         return $map
+    }
+
+    function Get-VisiWinProfile($Archive, [string] $XmlFile, [string[]] $Headers) {
+        $byName = @{}
+        foreach ($t in $Archive.Trends) { $byName[$t.Name] = $t }
+        $selected = New-Object 'System.Collections.Generic.List[VisiWin7.Trend]'
+        $decimals = New-Object 'System.Collections.Generic.List[int]'
+        foreach ($node in (Read-TrendCurves $XmlFile)) {
+            $name = $node.SelectSingleNode("*[local-name()='Trend']")
+            $desc = $node.SelectSingleNode("*[local-name()='Description']")
+            $precision = $node.SelectSingleNode("*[local-name()='DecPointValue']")
+            $digits = 0
+            if ($null -eq $name) { throw "XML profile '$XmlFile' contains a trend curve without a Trend element." }
+            $key = $name.InnerText.Trim()
+            if (-not $byName.ContainsKey($key)) {
+                throw "XML profile '$XmlFile' contains trend '$key', which was not found in the archive."
+            }
+            if ($null -eq $precision -or -not [int]::TryParse($precision.InnerText, [ref]$digits) -or $digits -lt 0 -or $digits -gt 15) {
+                throw "Invalid DecPointValue for '$key' in '$XmlFile' (expected 0-15)."
+            }
+            $trend = $byName[$key]
+            if ($null -ne $desc) { $trend.Description = $desc.InnerText }
+            $selected.Add($trend)
+            $decimals.Add($digits)
+        }
+        if ($selected.Count -eq 0) { throw "XML profile '$XmlFile' contains no trend curves." }
+        foreach ($line in $Headers) {
+            if (($line -split ';(?=(?:[^"]*"[^"]*")*[^"]*$)').Count -ne ($selected.Count + 1)) {
+                throw "VisiWin header column count does not match the $($selected.Count) trends in '$XmlFile'."
+            }
+        }
+        return @{ Trends = $selected.ToArray(); Decimals = $decimals.ToArray() }
     }
 
     # "Active.ActProcVal.All<.Feeder[0].ActFeedRate>" -> "Feeder[0].ActFeedRate"
@@ -1582,6 +1726,19 @@ namespace VisiWin7
         }
     }
 
+    if ($Format -eq 'VisiWin') {
+        $visiWinHeaderFile = Resolve-FsPath $VisiWinHeaderPath
+        Connect-UncShare $visiWinHeaderFile
+        $reader = [System.IO.File]::OpenText($visiWinHeaderFile)
+        try { $visiWinHeaders = [string[]]@($reader.ReadLine(), $reader.ReadLine()) }
+        finally { $reader.Dispose() }
+        if (-not $visiWinHeaders[0] -or -not $visiWinHeaders[1] -or
+            -not $visiWinHeaders[0].StartsWith('Name:;', [StringComparison]::Ordinal) -or
+            -not $visiWinHeaders[1].StartsWith('Unit:;', [StringComparison]::Ordinal)) {
+            throw "VisiWin header file '$visiWinHeaderFile' must begin with Name: and Unit: rows."
+        }
+    }
+
     # ---------- open log file ----------
     if (-not $NoLog) {
         if ($LogPath) { $logTarget = Resolve-FsPath $LogPath; Connect-UncShare $logTarget }
@@ -1714,6 +1871,10 @@ end {
 
         $csv = [System.IO.Path]::Combine($outDir, $base + '.csv')
 
+        if ($Format -eq 'VisiWin' -and $csv.Equals($visiWinHeaderFile, $pathComparison)) {
+            throw "Output '$csv' would overwrite the VisiWin header file. Choose another output directory."
+        }
+
         if (-not $seen.Add($csv)) { $stats.Skipped++; Write-Log -Level Warning "Skipped '$($f.FullName)': another archive already maps to '$csv'."; continue }
         # ---------- already converted? ----------
         $action = 'Convert'
@@ -1742,7 +1903,7 @@ end {
         # ---------- start message (console + log) ----------
         $actionText = switch ($action) { 'Override' { 'Overwriting' } 'Update' { 'Updating (archive changed)' } default { 'Converting' } }
         $sizeText   = '{0:N1} MB' -f ($f.Length / 1MB)
-        $fmtText    = if ($Format -eq 'Long') { 'Long' } elseif ($IntervalSeconds -gt 0) { "Wide, every $IntervalSeconds s" } else { 'Wide, every timestamp' }
+        $fmtText    = if ($Format -ne 'Wide') { $Format } elseif ($IntervalSeconds -gt 0) { "Wide, every $IntervalSeconds s" } else { 'Wide, every timestamp' }
         Write-Host ('{0:HH:mm:ss}  [{1}/{2}] {3}: {4} ({5})' -f (Get-Date), $n, $jobs.Count, $actionText, $f.FullName, $sizeText) -ForegroundColor Cyan
         Write-Host ('          -> {0}  [{1}]' -f $csv, $fmtText) -ForegroundColor DarkGray
         Write-Log ('BEGIN  [{0}/{1}] {2} {3} ({4}) -> {5} [{6}]' -f $n, $jobs.Count, $actionText, $f.FullName, $sizeText, $csv, $fmtText)
@@ -1757,7 +1918,11 @@ end {
 
             $descriptions = $null
             $xmlFile = Find-TrendXml $f $base
-            if ($xmlFile) {
+            if ($Format -eq 'VisiWin') {
+                if (-not $xmlFile) { throw "No XML trend profile found for '$($f.FullName)'." }
+                $visiWinProfile = Get-VisiWinProfile $archive $xmlFile $visiWinHeaders
+            }
+            elseif ($xmlFile) {
                 try {
                     $descriptions = Get-TrendDescriptions $xmlFile
                     Write-Log -Level Debug "Descriptions: $($descriptions.Count) from $xmlFile"
@@ -1767,15 +1932,23 @@ end {
                     $xmlFile = $null
                 }
             }
-            Set-TrendHeaders $archive $descriptions
+            if ($Format -ne 'VisiWin') { Set-TrendHeaders $archive $descriptions }
 
             [void][System.IO.Directory]::CreateDirectory($outDir)
 
             # Sample points: default = "Sample Point" column at the end of the CSV (matching timestamp);
             #                -IncludeSamplePoints = separate "<archive name>.samplepoints.csv" (only if any exist)
             $samplePointColumn = -not $IncludeSamplePoints
-            if ($Format -eq 'Wide') { $rows = [VisiWin7.VwhConverter]::WriteWide($archive, $csv, $delim, $IntervalSeconds, $samplePointColumn) }
-            else                    { $rows = [VisiWin7.VwhConverter]::WriteLong($archive, $csv, $delim, $samplePointColumn) }
+            $trendCount = $archive.Trends.Count
+            switch ($Format) {
+                'Wide' { $rows = [VisiWin7.VwhConverter]::WriteWide($archive, $csv, $delim, $IntervalSeconds, $samplePointColumn) }
+                'Long' { $rows = [VisiWin7.VwhConverter]::WriteLong($archive, $csv, $delim, $samplePointColumn) }
+                'VisiWin' {
+                    $rows = [VisiWin7.VwhConverter]::WriteVisiWin($visiWinProfile.Trends, $visiWinProfile.Decimals,
+                        $csv, $visiWinHeaders, $startTicks, $endTicks)
+                    $trendCount = $visiWinProfile.Trends.Length
+                }
+            }
 
             $samplePointCount = $archive.SamplePoints.Count
             $samplePointText = ''
@@ -1790,24 +1963,24 @@ end {
                     Write-Log -Level Debug "No sample points in $($f.FullName) - $samplePointCsv not created"
                 }
             }
-            elseif ($samplePointCount -gt 0) { $samplePointText = " | $samplePointCount sample point(s) in column Sample Point" }
+            elseif ($Format -ne 'VisiWin' -and $samplePointCount -gt 0) { $samplePointText = " | $samplePointCount sample point(s) in column Sample Point" }
 
             if ($Format -eq 'Wide' -and $rows -gt 1048575) {
                 Write-Log -Level Warning ("$($csv): $('{0:N0}' -f $rows) rows - Excel shows only the first 1,048,575 data rows. " +
                                           "Use -IntervalSeconds (e.g. 1 or 60) for a smaller file.")
             }
             Write-Host ('{0:HH:mm:ss}  [{1}/{2}] Done in {3:N1} s: {4} trends, {5:N0} rows{6}' -f (Get-Date), $n, $jobs.Count,
-                        $sw.Elapsed.TotalSeconds, $archive.Trends.Count, $rows, $samplePointText) -ForegroundColor Green
+                        $sw.Elapsed.TotalSeconds, $trendCount, $rows, $samplePointText) -ForegroundColor Green
             if ($action -eq 'Convert') { $stats.Ok++ } else { $stats.Updated++ }
             $stats.Rows += $rows
             $tag = switch ($action) { 'Override' { 'OVERWR' } 'Update' { 'UPDATE' } default { 'OK    ' } }
-            Write-Log ('{0} {1} -> {2} | {3} trends, {4} rows, {5:N1} s{6}{7}' -f $tag, $f.FullName, $csv, $archive.Trends.Count, $rows,
+            Write-Log ('{0} {1} -> {2} | {3} trends, {4} rows, {5:N1} s{6}{7}' -f $tag, $f.FullName, $csv, $trendCount, $rows,
                        $sw.Elapsed.TotalSeconds, $(if ($xmlFile) { " | XML $xmlFile" } else { '' }), $samplePointText)
             [pscustomobject]@{
                 Source  = $f.FullName
                 Output  = $csv
                 Xml     = $xmlFile
-                Trends  = $archive.Trends.Count
+                Trends  = $trendCount
                 Rows    = $rows
                 Seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1)
                 Status  = $(switch ($action) { 'Override' { 'Overwritten' } 'Update' { 'Updated' } default { 'OK' } })

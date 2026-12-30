@@ -92,8 +92,9 @@ function New-CompoundFile([System.Collections.Specialized.OrderedDictionary] $St
     return , $b
 }
 
-# Trend stream: 52 byte header, then [double time][uint flags][double value] records
-function New-TrendStream([object[]] $Records) {
+# Trend stream: 52 byte header, then [double time][uint flags][double value] records.
+# -Legacy: older archives prefix each record with FE EF EF FE and 2 further bytes.
+function New-TrendStream([object[]] $Records, [switch] $Legacy) {
     $ms = New-Object System.IO.MemoryStream
     $bw = New-Object System.IO.BinaryWriter($ms)
     $h = New-Object byte[] 52
@@ -102,7 +103,9 @@ function New-TrendStream([object[]] $Records) {
     Set-Bytes $h 40 ([BitConverter]::GetBytes([uint32]8))
     Set-Bytes $h 48 ([BitConverter]::GetBytes([uint32]296))
     $bw.Write($h)
-    foreach ($r in $Records) { $bw.Write([double]$r.Time); $bw.Write([uint32]$r.Flags); $bw.Write([double]$r.Value) }
+    foreach ($r in $Records) {
+        if ($Legacy) { $bw.Write([byte[]](0xFE, 0xEF, 0xEF, 0xFE, 0x00, 0xC0)) }
+        $bw.Write([double]$r.Time); $bw.Write([uint32]$r.Flags); $bw.Write([double]$r.Value) }
     $bw.Flush()
     return , $ms.ToArray()
 }
@@ -134,12 +137,12 @@ function New-NotesStream([double] $Time, [string] $Text) {
 $t0 = ([datetime]'2026-12-10T07:40:00').ToOADate()
 function OA([double] $Seconds) { return $t0 + $Seconds / 86400.0 }
 
-function New-TestArchive {
+function New-TestArchive([switch] $Legacy) {
     $s = New-Object System.Collections.Specialized.OrderedDictionary
-    $s['T_1'] = New-TrendStream @(
+    $s['T_1'] = New-TrendStream -Legacy:$Legacy @(
         @{ Time = (OA 0); Flags = $ArchiveStart; Value = [double][float]20.3434 },
         @{ Time = (OA 1); Flags = 0; Value = 21.5 })
-    $s['T_2'] = New-TrendStream @(
+    $s['T_2'] = New-TrendStream -Legacy:$Legacy @(
         @{ Time = (OA 2); Flags = 0; Value = 0.0000123 },
         @{ Time = (OA 0.5); Flags = 0; Value = 150 })    # unsorted on purpose
     $s['CONFIG'] = New-ConfigStream @(
@@ -224,6 +227,19 @@ try {
         Assert ($r.Output -match '2 already converted') 'summary reports 2 already converted' $r.Output
     }
 
+    Write-Host 'Older archive layout with record prefix'
+    $legacyIn = Join-Path $root 'legacy'
+    [void][System.IO.Directory]::CreateDirectory($legacyIn)
+    [System.IO.File]::WriteAllBytes((Join-Path $legacyIn 'old.vwh'), (New-TestArchive -Legacy))
+    [System.IO.File]::Copy((Join-Path $dirB 'b.xml'), (Join-Path $legacyIn 'old.xml'))
+    $r = Invoke-Converter @($legacyIn, '-OutputDirectory', (Join-Path $root 'legacyout'), '-NoLog')
+    Assert ($r.ExitCode -eq 0) "exit code 0 (got $($r.ExitCode))" $r.Output
+    $csvOld = Join-Path (Join-Path $root 'legacyout') 'old.csv'
+    if (Test-Path -LiteralPath $csvOld) {
+        $actual = Read-Csv $csvOld
+        Assert ($actual -ceq $expected) 'same Wide CSV as the current layout' "--- expected`n$expected--- actual`n$actual"
+    }
+
     Write-Host 'Long format, relative paths, comma delimiter'
     Push-Location $root
     try { $r = Invoke-Converter @((Join-Path 'in' 'LineB'), '-Format', 'Long', '-Delimiter', ',', '-OutputDirectory', 'long', '-NoLog') }
@@ -244,6 +260,25 @@ try {
     [System.IO.File]::WriteAllBytes((Join-Path $bad 'broken.vwh'), (New-Object byte[] 600))
     $r = Invoke-Converter @($bad, '-OutputDirectory', (Join-Path $root 'badout'), '-NoLog')
     Assert ($r.ExitCode -eq 1) "exit code 1 (got $($r.ExitCode))" $r.Output
+
+    Write-Host 'VisiWin export uses profile order, fixed decimals and inclusive whole-second bounds'
+    $profile = Join-Path $root 'profile.xml'
+    [System.IO.File]::WriteAllText($profile,
+        '<TrendProfile><TrendCurve><Trend>Trend002</Trend><Description>Line</Description><DecPointValue>0</DecPointValue></TrendCurve>' +
+        '<TrendCurve><Trend>Trend001</Trend><Description/><DecPointValue>0</DecPointValue></TrendCurve></TrendProfile>')
+    $header = Join-Path $root 'header.csv'
+    [System.IO.File]::WriteAllText($header, "Name:;Line speed;Feed rate`r`nUnit:;rpm;kg/h`r`nignored")
+    $visOut = Join-Path $root 'visiwin'
+    $r = Invoke-Converter @($dirB, '-Format', 'VisiWin', '-XmlPath', $profile, '-VisiWinHeaderPath', $header,
+        '-StartTime', '2026-12-10T07:40:01', '-EndTime', '2026-12-10T07:40:01', '-OutputDirectory', $visOut, '-NoLog')
+    Assert ($r.ExitCode -eq 0) "VisiWin export exit code 0 (got $($r.ExitCode))" $r.Output
+    $visCsv = Join-Path $visOut 'b.csv'
+    if (Test-Path -LiteralPath $visCsv) {
+        $expected = "Name:;Line speed;Feed rate`r`nUnit:;rpm;kg/h`r`nDescription:;Line;`r`n10.12.2026 07:40:01; 150; 22`r`n"
+        $bytes = [System.IO.File]::ReadAllBytes($visCsv)
+        Assert (($bytes[0] -eq 255) -and ($bytes[1] -eq 254) -and ((Read-Csv $visCsv) -ceq $expected)) 'VisiWin CSV content and UTF-16LE BOM'
+    }
+    else { Assert $false 'VisiWin CSV written' }
 
     if (-not $onWindows) {
         Write-Host 'Case-sensitive file names (Linux / macOS)'
