@@ -4,7 +4,8 @@ Converts VisiWin 7 trend archives (`*.vwh`, `*.vwh.zip`) to CSV.
 
 VwhConverter is a Windows console program (PowerShell source `VwhConverter.ps1`, delivered as
 `VwhConverter.exe`). It runs on .NET Framework 4.x, which is included in Windows 10/11 and
-Windows Server 2016+.
+Windows Server 2016+. The script `VwhConverter.ps1` also runs with Windows PowerShell 5.1 and with
+PowerShell 7 (`pwsh`) on Windows, Linux (e.g. Ubuntu) and macOS.
 
 ## Features
 
@@ -26,7 +27,20 @@ VwhConverter <Path> [<Path> ...] [options]
 VwhConverter -Help
 ```
 
-Running the program without parameters shows the help.
+Run the program without parameters to show the help.
+
+### Linux / macOS
+
+Install [PowerShell 7](https://learn.microsoft.com/powershell/scripting/install/install-ubuntu) and
+run the script with `pwsh`:
+
+```bash
+pwsh ./VwhConverter.ps1 /mnt/trend -Recurse -OutputDirectory ~/export
+```
+
+UNC paths and `-User` work on Windows only. On Linux, mount the SMB share first (for example
+`mount -t cifs //plc-hmi01/Trend\ Data /mnt/trend -o username=svc-visiwin`) and pass the mount
+path. File names are case-sensitive. CSV files are identical on all platforms (UTF-8 with BOM, CRLF).
 
 ### Examples
 
@@ -116,12 +130,22 @@ Start in   C:\Tools
 
 Run the task as an account with access to the shares (no password prompt is possible).
 
-## Build
+## Build and tests
 
-Every push and pull request runs the [Build VwhConverter.exe](.github/workflows/build.yml)
-workflow. It compiles `VwhConverter.ps1` with [PS2EXE](https://github.com/MScholtes/PS2EXE),
-checks `VwhConverter.exe -Help` and uploads the exe (with README and LICENSE) as a build artifact
-on the workflow run page.
+Every push and pull request runs the [Test and build](.github/workflows/build.yml) workflow:
+
+1. **Test**: [tests/Test-VwhConverter.ps1](tests/Test-VwhConverter.ps1) builds synthetic VisiWin
+   archives and checks the CSV output on Ubuntu (`pwsh`), Windows (`pwsh`) and Windows
+   PowerShell 5.1.
+2. **Build**: compiles `VwhConverter.ps1` with [PS2EXE](https://github.com/MScholtes/PS2EXE),
+   checks `VwhConverter.exe -Help` and uploads the exe (with README and LICENSE) as a build
+   artifact on the workflow run page.
+
+Run the tests locally:
+
+```powershell
+pwsh ./tests/Test-VwhConverter.ps1
+```
 
 To build locally in Windows PowerShell 5.1:
 
