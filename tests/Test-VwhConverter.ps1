@@ -267,3 +267,4 @@ finally {
 
 if ($failures.Count -gt 0) { Write-Host "$($failures.Count) test(s) failed." -ForegroundColor Red; exit 1 }
 Write-Host 'All tests passed.' -ForegroundColor Green
+exit 0
