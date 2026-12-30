@@ -1,0 +1,59 @@
+name: Build VwhConverter.exe
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        # PS2EXE compiles with the .NET Framework compiler of Windows PowerShell 5.1
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PS2EXE
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-Module -Name ps2exe -Scope CurrentUser -Force
+
+      - name: Read version
+        id: version
+        run: |
+          $match = Select-String -Path VwhConverter.ps1 -Pattern '^\s*Version\s*:\s*(\d+\.\d+\.\d+)' | Select-Object -First 1
+          if (-not $match) { throw 'Version not found in VwhConverter.ps1' }
+          $version = $match.Matches[0].Groups[1].Value
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "Version $version"
+
+      - name: Compile
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Invoke-PS2EXE -inputFile VwhConverter.ps1 -outputFile dist\VwhConverter.exe `
+            -title 'VwhConverter' -description 'Converts VisiWin 7 trend archives to CSV' `
+            -product 'VwhConverter' -copyright 'Copyright (c) 2026 Joel Baeck, MIT License' `
+            -version '${{ steps.version.outputs.version }}.0'
+          if (-not (Test-Path dist\VwhConverter.exe)) { throw 'Compilation failed' }
+
+      - name: Smoke test
+        run: |
+          $out = & .\dist\VwhConverter.exe -Help 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "VwhConverter.exe -Help exited with $LASTEXITCODE" }
+          if ($out -notmatch 'VwhConverter') { throw "Unexpected help output:`n$out" }
+          Write-Host $out
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VwhConverter-${{ steps.version.outputs.version }}-${{ github.sha }}
+          path: |
+            dist/VwhConverter.exe
+            README.md
+            LICENSE
+          if-no-files-found: error
